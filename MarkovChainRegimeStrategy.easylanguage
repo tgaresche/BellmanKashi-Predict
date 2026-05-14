@@ -1,0 +1,242 @@
+{*******************************************************************************
+  MARKOV CHAIN REGIME SWITCHING STRATEGY
+  Reference: @RohOnChain – "How To Use Markov Chains To Win Every Single Trade"
+             https://x.com/rohonchain/status/2054217651015340148
+
+  THEORY
+  ------
+  Markets cycle through three hidden regimes: Bull, Bear, and Sideways.
+  A discrete-time Markov chain models the one-step transition probabilities
+  between these regimes via a 3x3 stochastic matrix P, estimated from
+  recent price data using a rolling observation window.
+
+  At each bar the signal is:
+
+      S = P(next = Bull | current regime) - P(next = Bear | current regime)
+
+  This scalar measures net directional conviction.
+
+      S >  EntryThreshold  →  Enter / hold Long
+      S < -EntryThreshold  →  Enter / hold Short
+    |S| <  ExitThreshold   →  Exit to Flat
+      otherwise            →  Hold current position
+
+  REGIME CLASSIFICATION
+  ---------------------
+  r(t) = (Close(t) - Close(t - RegimeLookback)) / Close(t - RegimeLookback) × 100
+
+      r >  ReturnThreshold  →  Bull   (state 0)
+      r < -ReturnThreshold  →  Bear   (state 1)
+      |r| ≤ ReturnThreshold →  Sideways (state 2)
+
+  TRANSITION MATRIX (rolling window)
+  -----------------------------------
+  A rolling window of TransitionWindow consecutive (state[t-1] → state[t]) pairs
+  is maintained via incremental add/remove for O(1) per-bar cost. Row-normalization
+  gives empirical probabilities used directly as the signal.
+
+  Stationary distribution (long-run): π = π × P
+
+  DESIGN GOALS
+  ------------
+  • Symmetrical: identical logic for longs and shorts
+  • Futures-ready: works on any contract, any interval
+  • Multiwalk-compatible: all key parameters are declared as Inputs
+
+  MULTIWALK SUGGESTED OPTIMIZATION RANGES
+  ----------------------------------------
+  RegimeLookback    10 – 50    step  5
+  TransitionWindow  50 – 250   step 25
+  ReturnThreshold   0.25 – 2.0 step 0.25
+  EntryThreshold    0.10 – 0.50 step 0.05
+  ExitThreshold     0.05 – 0.20 step 0.05
+  ATRPeriod         10 – 20    step  2
+  StopATRMult       1.0 – 4.0  step  0.5
+*******************************************************************************}
+
+Inputs:
+  RegimeLookback(20),      { Bars over which the regime-defining return is measured  }
+  TransitionWindow(100),   { Rolling bar-count for empirical P-matrix estimation     }
+  ReturnThreshold(0.50),   { % boundary separating Bull / Bear from Sideways         }
+  EntryThreshold(0.30),    { |Signal| required to enter or flip a position           }
+  ExitThreshold(0.10),     { |Signal| at which an open position is closed to flat    }
+  ATRPeriod(14),           { Look-back for AvgTrueRange stop calculation             }
+  StopATRMult(2.0);        { ATR multiplier for initial stop distance                }
+
+Variables:
+  { Regime classification }
+  BarReturn(0),
+  CurrState(2),            { Current regime  0=Bull  1=Bear  2=Sideways             }
+  PrevState(2),
+  OldFrom(2),
+  OldTo(2),
+
+  { Rolling 3×3 transition count matrix
+    TC[from_state][to_state]  — states: 0=Bull, 1=Bear, 2=Sideways                 }
+  TC00(0), TC01(0), TC02(0),   { transitions from Bull    }
+  TC10(0), TC11(0), TC12(0),   { transitions from Bear    }
+  TC20(0), TC21(0), TC22(0),   { transitions from Sideways }
+
+  { Row totals (kept ≥ 1 to prevent division by zero)                               }
+  RowBull(1),
+  RowBear(1),
+  RowSidew(1),
+
+  { One-step forward probabilities for the current regime                           }
+  BullProb(0),
+  BearProb(0),
+
+  { Net directional signal                                                           }
+  MarkovSignal(0),
+
+  { Trade management                                                                 }
+  ATRVal(0),
+  LongStop(0),
+  ShortStop(0),
+
+  WarmupDone(False);
+
+{===============================================================================
+  STEP 1 – REGIME CLASSIFICATION
+  Compute a normalized rolling return and map it to one of three states.
+===============================================================================}
+
+BarReturn = (Close - Close[RegimeLookback]) / Close[RegimeLookback] * 100;
+
+If   BarReturn >  ReturnThreshold Then CurrState = 0    { Bull     }
+Else If BarReturn < -ReturnThreshold Then CurrState = 1  { Bear     }
+Else                                      CurrState = 2;  { Sideways }
+
+{===============================================================================
+  STEP 2 – ROLLING TRANSITION COUNT MATRIX
+  Maintain an incremental rolling window of exactly TransitionWindow pairs.
+  Each bar: remove the oldest pair, add the newest pair. O(1) per bar.
+===============================================================================}
+
+If CurrentBar >= RegimeLookback + 2 Then Begin
+
+  PrevState = CurrState[1];   { regime on the bar immediately before this one }
+
+  { ── Remove the pair that just rolled out of the window ──────────────────── }
+  If CurrentBar >= RegimeLookback + TransitionWindow + 2 Then Begin
+
+    OldFrom = CurrState[TransitionWindow + 1];  { state TWin+1 bars ago }
+    OldTo   = CurrState[TransitionWindow];      { state TWin   bars ago }
+
+    If OldFrom = 0 Then Begin                   { was departing from Bull }
+      If OldTo = 0 Then TC00 = TC00 - 1
+      Else If OldTo = 1 Then TC01 = TC01 - 1
+      Else TC02 = TC02 - 1;
+    End Else If OldFrom = 1 Then Begin          { was departing from Bear }
+      If OldTo = 0 Then TC10 = TC10 - 1
+      Else If OldTo = 1 Then TC11 = TC11 - 1
+      Else TC12 = TC12 - 1;
+    End Else Begin                              { was departing from Sideways }
+      If OldTo = 0 Then TC20 = TC20 - 1
+      Else If OldTo = 1 Then TC21 = TC21 - 1
+      Else TC22 = TC22 - 1;
+    End;
+
+  End;  { end remove }
+
+  { ── Add the new transition (PrevState → CurrState) ──────────────────────── }
+  If PrevState = 0 Then Begin
+    If CurrState = 0 Then TC00 = TC00 + 1
+    Else If CurrState = 1 Then TC01 = TC01 + 1
+    Else TC02 = TC02 + 1;
+  End Else If PrevState = 1 Then Begin
+    If CurrState = 0 Then TC10 = TC10 + 1
+    Else If CurrState = 1 Then TC11 = TC11 + 1
+    Else TC12 = TC12 + 1;
+  End Else Begin
+    If CurrState = 0 Then TC20 = TC20 + 1
+    Else If CurrState = 1 Then TC21 = TC21 + 1
+    Else TC22 = TC22 + 1;
+  End;  { end add }
+
+End;  { end warmup guard for matrix update }
+
+{===============================================================================
+  STEP 3 – ROW-NORMALIZED PROBABILITY MATRIX
+  Divide each row count by its row total to obtain empirical probabilities.
+  MaxList(..., 1) prevents division by zero during the warmup period.
+===============================================================================}
+
+RowBull  = MaxList(TC00 + TC01 + TC02, 1);
+RowBear  = MaxList(TC10 + TC11 + TC12, 1);
+RowSidew = MaxList(TC20 + TC21 + TC22, 1);
+
+{===============================================================================
+  STEP 4 – MARKOV SIGNAL
+  Extract the one-step forward distribution for the current regime and
+  compute  S = P(Bull next) - P(Bear next).
+
+  Equivalent to the Python signal from the original framework:
+    signal = bull_prob - bear_prob  (from P[current_state] row)
+===============================================================================}
+
+If CurrState = 0 Then Begin          { currently in Bull regime }
+  BullProb = TC00 / RowBull;
+  BearProb = TC01 / RowBull;
+End Else If CurrState = 1 Then Begin { currently in Bear regime }
+  BullProb = TC10 / RowBear;
+  BearProb = TC11 / RowBear;
+End Else Begin                       { currently in Sideways regime }
+  BullProb = TC20 / RowSidew;
+  BearProb = TC21 / RowSidew;
+End;
+
+MarkovSignal = BullProb - BearProb;
+
+{===============================================================================
+  STEP 5 – TRADE LOGIC  (fully symmetrical long / short)
+
+  Signal thresholds replicate the original Python position-sizing rule:
+
+    signal > +EntryThreshold  →  position =  1.0  (full long)
+    signal < -EntryThreshold  →  position = -1.0  (full short)
+    |signal| < ExitThreshold  →  position =  0.0  (flat)
+    otherwise                 →  hold current position
+
+  Positions flip in a single order (EasyLanguage closes the opposite side
+  automatically when a new entry order is issued).
+
+  Stop loss: ATR-based initial protective stop, symmetrical for long and short.
+===============================================================================}
+
+WarmupDone = (CurrentBar >= RegimeLookback + TransitionWindow + 10);
+
+If WarmupDone Then Begin
+
+  ATRVal = AvgTrueRange(ATRPeriod);
+
+  { ── Long entry (or flip from short) ───────────────────────────────────── }
+  If MarkovSignal > EntryThreshold Then Begin
+    If MarketPosition <= 0 Then
+      Buy("MC_Long") Next Bar At Market;
+  End;
+
+  { ── Short entry (or flip from long) ───────────────────────────────────── }
+  If MarkovSignal < -EntryThreshold Then Begin
+    If MarketPosition >= 0 Then
+      SellShort("MC_Short") Next Bar At Market;
+  End;
+
+  { ── Signal-decay flat exit ─────────────────────────────────────────────── }
+  If AbsValue(MarkovSignal) < ExitThreshold Then Begin
+    If MarketPosition = 1  Then ExitLong("MC_FlatLong")   Next Bar At Market;
+    If MarketPosition = -1 Then ExitShort("MC_FlatShort") Next Bar At Market;
+  End;
+
+  { ── ATR-based initial protective stop (symmetrical) ──────────────────── }
+  If MarketPosition = 1 Then Begin
+    LongStop  = EntryPrice - ATRVal * StopATRMult;
+    ExitLong("MC_StopLong") Next Bar At LongStop Stop;
+  End;
+
+  If MarketPosition = -1 Then Begin
+    ShortStop = EntryPrice + ATRVal * StopATRMult;
+    ExitShort("MC_StopShort") Next Bar At ShortStop Stop;
+  End;
+
+End;  { end WarmupDone }
