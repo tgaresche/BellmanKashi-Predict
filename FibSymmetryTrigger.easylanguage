@@ -1,0 +1,239 @@
+{*******************************************************************************
+  FIBONACCI SYMMETRY TRIGGER STRATEGY
+  Reference: "Fibonacci Price Relationships" – price symmetry analysis,
+             8/34 EMA triggers, and ATR-based risk management for futures.
+
+  THEORY
+  ------
+  Markets trend in impulse waves separated by corrective swings.  The
+  Symmetry setup measures the size of a PRIOR corrective swing and projects
+  its 100% measured move (equal swing) from the NEXT swing extreme in the
+  same direction.  The resulting price zone is high-probability support in
+  an uptrend (or resistance in a downtrend).
+
+  A zone alone is not an entry – a TRIGGER (8 EMA crossing the 34 EMA) must
+  confirm that the market is resuming its trend before a position is opened.
+
+  LONG SETUP SEQUENCE
+  -------------------
+  1.  FastEMA > SlowEMA              →  uptrend filter
+  2.  Identify swing sequence: SH2 → SL1 → SH1 (SH1 > SH2)
+        SH2 = prior swing high
+        SL1 = corrective swing low after SH2
+        SH1 = new swing high above SH2 (confirms uptrend continuation)
+  3.  Corrective decline  = SH2 – SL1
+  4.  Symmetry support    = SH1 – (SH2 – SL1)      (100% projection from SH1)
+  5.  Price pulls back into zone [SymmSupport ± ZoneTol %]
+  6.  Trigger: FastEMA crosses ABOVE SlowEMA while bar touches the zone
+  7.  Buy next bar at market
+
+  SHORT SETUP SEQUENCE  (mirror of Long – fully symmetrical)
+  -----------------------------------------------------------
+  1.  FastEMA < SlowEMA              →  downtrend filter
+  2.  Identify swing sequence: SL2 → SH1 → SL1 (SL1 < SL2)
+        SL2 = prior swing low
+        SH1 = corrective swing high after SL2
+        SL1 = new swing low below SL2 (confirms downtrend continuation)
+  3.  Corrective rally     = SH1 – SL2
+  4.  Symmetry resistance  = SL1 + (SH1 – SL2)     (100% projection from SL1)
+  5.  Price rallies into zone [SymmResist ± ZoneTol %]
+  6.  Trigger: FastEMA crosses BELOW SlowEMA while bar touches the zone
+  7.  Sell short next bar at market
+
+  STOP LOSS  (symmetrical)
+  ---------
+  EntryPrice ± AvgTrueRange(ATRPeriod) × StopATRMult
+
+  PROFIT TARGET
+  -------------
+  EntryPrice ± InitialRisk × Target1RR
+  Default Target1RR = 1.272  →  the 1.272 Fibonacci extension of initial risk.
+  (Article also cites 1.618 and 2.618 extensions; extend Target1RR to test them.)
+
+  MULTIWALK / WALK-FORWARD OPTIMIZATION RANGES
+  ─────────────────────────────────────────────────────────────────────────────
+  Parameter      Start    Stop   Step     Values tested          Count
+  ─────────────────────────────────────────────────────────────────────────────
+  FastEMA            5      13      4     5,  9, 13                  3
+  SlowEMA           21      55     17     21, 38, 55                 3
+  SwingStrength      3       7      2     3,  5,  7                  3
+  ZoneTol         0.25    0.75   0.25     0.25, 0.50, 0.75           3
+  StopATRMult      1.5     3.0    0.5     1.5, 2.0, 2.5, 3.0        4
+  ATRPeriod         10      20      5     10, 15, 20                 3
+  ─────────────────────────────────────────────────────────────────────────────
+  Total iterations: 3 × 3 × 3 × 3 × 4 × 3 = 972  (≤ 1,000 ✓)
+
+  Fibonacci-natural anchors from the article:
+    FastEMA = 8,  SlowEMA = 34  (default intraday / futures trigger combo)
+  The step values above approximate these for automated optimization sweeps.
+  For a focused test start with FastEMA = 8, SlowEMA = 34 before running the
+  full grid.
+*******************************************************************************}
+
+Inputs:
+  FastEMA(8),          { Fast EMA period – trigger / trend line                  }
+  SlowEMA(34),         { Slow EMA period – trend / trigger reference             }
+  SwingStrength(5),    { Bars on each side required to confirm a swing pivot     }
+  ZoneTol(0.50),       { Symmetry zone half-width as % of zone-center price      }
+  ATRPeriod(14),       { Lookback period for Average True Range                  }
+  StopATRMult(2.0),    { ATR multiplier for initial stop distance                }
+  Target1RR(1.272);    { Profit target as a multiple of initial risk             }
+
+Variables:
+  FastVal(0),
+  SlowVal(0),
+  ATRVal(0),
+
+  { Swing pivot prices and confirming bar numbers (1 = most recent, 2 = prior) }
+  SH1(0),   SH1_Bar(0),
+  SH2(0),   SH2_Bar(0),
+  SL1(0),   SL1_Bar(0),
+  SL2(0),   SL2_Bar(0),
+  ShDetect(0),
+  SlDetect(0),
+
+  { Symmetry zone boundaries }
+  SymmCtr_L(0),   ZoneHi_L(0),   ZoneLo_L(0),
+  SymmCtr_S(0),   ZoneHi_S(0),   ZoneLo_S(0),
+
+  { Setup flags }
+  InLongZone(False),
+  InShortZone(False),
+
+  { Trade management levels }
+  TradeRisk(0),
+  LongStop(0),   LongTgt(0),
+  ShortStop(0),  ShortTgt(0),
+
+  WarmupOK(False);
+
+{===============================================================================
+  STEP 1 – INDICATOR VALUES
+===============================================================================}
+
+FastVal  = XAverage(Close, FastEMA);
+SlowVal  = XAverage(Close, SlowEMA);
+ATRVal   = AvgTrueRange(ATRPeriod);
+
+{ Allow EMAs and enough swing history to form before trading }
+WarmupOK = CurrentBar > (SlowEMA + SwingStrength * 4 + ATRPeriod + 5);
+
+{===============================================================================
+  STEP 2 – SWING PIVOT DETECTION
+  SwingHigh / SwingLow fire on the bar that is SwingStrength bars AFTER the
+  actual pivot, giving SwingStrength confirmed bars to the right.  Store both
+  the price and the bar number where the pivot actually occurred.
+===============================================================================}
+
+ShDetect = SwingHigh(1, High, SwingStrength, SwingStrength);
+SlDetect = SwingLow (1, Low,  SwingStrength, SwingStrength);
+
+If ShDetect <> 0 Then Begin
+  SH2 = SH1;   SH2_Bar = SH1_Bar;
+  SH1 = ShDetect;
+  SH1_Bar = CurrentBar - SwingStrength;
+End;
+
+If SlDetect <> 0 Then Begin
+  SL2 = SL1;   SL2_Bar = SL1_Bar;
+  SL1 = SlDetect;
+  SL1_Bar = CurrentBar - SwingStrength;
+End;
+
+{===============================================================================
+  STEP 3 – SYMMETRY ZONE CALCULATION
+
+  Long zone requires the temporal sequence  SH2 → SL1 → SH1  (checked via
+  bar numbers) and SH1 > SH2 (new high) and SH2 > SL1 (valid correction).
+
+  Short zone requires the temporal sequence  SL2 → SH1 → SL1  and
+  SL1 < SL2 (new low) and SH1 > SL2 (valid correction).
+
+  The zone check tests whether the current bar's high-low range OVERLAPS the
+  computed symmetry zone, matching how price "tests" a zone in practice.
+===============================================================================}
+
+InLongZone  = False;
+InShortZone = False;
+
+{ ── Long symmetry support zone ───────────────────────────────────────────── }
+If WarmupOK
+   And FastVal > SlowVal                      { uptrend filter                 }
+   And SH1 > 0 And SH2 > 0 And SL1 > 0
+   And SH1 > SH2                             { new high above prior high       }
+   And SH2_Bar < SL1_Bar                     { correction occurred after SH2   }
+   And SL1_Bar < SH1_Bar                     { new high occurred after SL1     }
+   And SH2 > SL1 Then Begin                  { non-zero corrective range       }
+
+  SymmCtr_L = SH1 - (SH2 - SL1);            { 100% symmetry projection        }
+  ZoneHi_L  = SymmCtr_L * (1 + ZoneTol / 100);
+  ZoneLo_L  = SymmCtr_L * (1 - ZoneTol / 100);
+  If (Low <= ZoneHi_L) And (High >= ZoneLo_L) Then
+    InLongZone = True;
+
+End;
+
+{ ── Short symmetry resistance zone ───────────────────────────────────────── }
+If WarmupOK
+   And FastVal < SlowVal                      { downtrend filter               }
+   And SL1 > 0 And SL2 > 0 And SH1 > 0
+   And SL1 < SL2                             { new low below prior low         }
+   And SL2_Bar < SH1_Bar                     { correction occurred after SL2   }
+   And SH1_Bar < SL1_Bar                     { new low occurred after SH1      }
+   And SH1 > SL2 Then Begin                  { non-zero corrective range       }
+
+  SymmCtr_S = SL1 + (SH1 - SL2);            { 100% symmetry projection        }
+  ZoneHi_S  = SymmCtr_S * (1 + ZoneTol / 100);
+  ZoneLo_S  = SymmCtr_S * (1 - ZoneTol / 100);
+  If (Low <= ZoneHi_S) And (High >= ZoneLo_S) Then
+    InShortZone = True;
+
+End;
+
+{===============================================================================
+  STEP 4 – ENTRY ORDERS
+  Entry fires when price is touching the symmetry zone AND the EMA crossover
+  trigger occurs on the same bar.  The order executes at the next bar open.
+  The EMA relationship (FastEMA > SlowEMA in uptrend) also acts as the
+  trend filter that gates each direction independently.
+===============================================================================}
+
+If WarmupOK Then Begin
+
+  { ── Long entry: zone test + 8 EMA crosses above 34 EMA ────────────────── }
+  If InLongZone And MarketPosition <= 0 Then Begin
+    If FastVal Crosses Above SlowVal Then
+      Buy("FST_Long") Next Bar At Market;
+  End;
+
+  { ── Short entry: zone test + 8 EMA crosses below 34 EMA ───────────────── }
+  If InShortZone And MarketPosition >= 0 Then Begin
+    If FastVal Crosses Below SlowVal Then
+      SellShort("FST_Short") Next Bar At Market;
+  End;
+
+  {=============================================================================
+    STEP 5 – STOP AND TARGET ORDERS  (symmetrical for long and short)
+
+    Stop:   ATR × StopATRMult below / above entry
+    Target: InitialRisk × Target1RR above / below entry
+            (1.272 default = the first Fibonacci extension cited in the article)
+  =============================================================================}
+
+  If MarketPosition = 1 Then Begin
+    TradeRisk = ATRVal * StopATRMult;
+    LongStop  = EntryPrice - TradeRisk;
+    LongTgt   = EntryPrice + TradeRisk * Target1RR;
+    ExitLong("FST_LStop") Next Bar At LongStop Stop;
+    ExitLong("FST_LTgt")  Next Bar At LongTgt  Limit;
+  End;
+
+  If MarketPosition = -1 Then Begin
+    TradeRisk  = ATRVal * StopATRMult;
+    ShortStop  = EntryPrice + TradeRisk;
+    ShortTgt   = EntryPrice - TradeRisk * Target1RR;
+    ExitShort("FST_SStop") Next Bar At ShortStop Stop;
+    ExitShort("FST_STgt")  Next Bar At ShortTgt  Limit;
+  End;
+
+End;
