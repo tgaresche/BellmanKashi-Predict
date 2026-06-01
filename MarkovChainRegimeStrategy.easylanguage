@@ -235,19 +235,19 @@ If WarmupDone Then Begin
 
   { ── Signal-decay flat exit ─────────────────────────────────────────────── }
   If AbsValue(MarkovSignal) < ExitThreshold Then Begin
-    If MarketPosition = 1  Then ExitLong("MC_FlatLong")   Next Bar At Market;
-    If MarketPosition = -1 Then ExitShort("MC_FlatShort") Next Bar At Market;
+    If MarketPosition = 1  Then Sell("MC_FlatLong")       Next Bar At Market;
+    If MarketPosition = -1 Then BuyToCover("MC_FlatShort") Next Bar At Market;
   End;
 
   { ── ATR-based initial protective stop (symmetrical) ──────────────────── }
   If MarketPosition = 1 Then Begin
     LongStop  = EntryPrice - ATRVal * StopATRMult;
-    ExitLong("MC_StopLong") Next Bar At LongStop Stop;
+    Sell("MC_StopLong") Next Bar At LongStop Stop;
   End;
 
   If MarketPosition = -1 Then Begin
     ShortStop = EntryPrice + ATRVal * StopATRMult;
-    ExitShort("MC_StopShort") Next Bar At ShortStop Stop;
+    BuyToCover("MC_StopShort") Next Bar At ShortStop Stop;
   End;
 
 End;  { end WarmupDone }
