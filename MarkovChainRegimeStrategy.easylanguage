@@ -106,14 +106,17 @@ Variables:
 
 {===============================================================================
   STEP 1 – REGIME CLASSIFICATION
-  Compute a normalized rolling return and map it to one of three states.
+  Default to Sideways, then override only when the reference bar is loaded
+  and non-zero. This prevents divide-by-zero during platform initialization
+  when Close[RegimeLookback] has not been populated yet.
 ===============================================================================}
 
-BarReturn = (Close - Close[RegimeLookback]) / Close[RegimeLookback] * 100;
-
-If   BarReturn >  ReturnThreshold Then CurrState = 0    { Bull     }
-Else If BarReturn < -ReturnThreshold Then CurrState = 1  { Bear     }
-Else                                      CurrState = 2;  { Sideways }
+CurrState = 2;  { default: Sideways }
+If Close[RegimeLookback] <> 0 Then Begin
+  BarReturn = (Close - Close[RegimeLookback]) / Close[RegimeLookback] * 100;
+  If   BarReturn >  ReturnThreshold Then CurrState = 0   { Bull     }
+  Else If BarReturn < -ReturnThreshold Then CurrState = 1; { Bear   }
+End;
 
 {===============================================================================
   STEP 2 – ROLLING TRANSITION COUNT MATRIX
@@ -216,7 +219,7 @@ WarmupDone = (CurrentBar >= RegimeLookback + TransitionWindow + 10);
 
 If WarmupDone Then Begin
 
-  ATRVal = AvgTrueRange(ATRPeriod);
+  ATRVal = MaxList(AvgTrueRange(ATRPeriod), 0.000001);  { guard: never zero }
 
   { ── Long entry (or flip from short) ───────────────────────────────────── }
   If MarkovSignal > EntryThreshold Then Begin
