@@ -43,15 +43,23 @@
   • Futures-ready: works on any contract, any interval
   • Multiwalk-compatible: all key parameters are declared as Inputs
 
-  MULTIWALK SUGGESTED OPTIMIZATION RANGES
-  ----------------------------------------
-  RegimeLookback    10 – 50    step  5
-  TransitionWindow  50 – 250   step 25
-  ReturnThreshold   0.25 – 2.0 step 0.25
-  EntryThreshold    0.10 – 0.50 step 0.05
-  ExitThreshold     0.05 – 0.20 step 0.05
-  ATRPeriod         10 – 20    step  2
-  StopATRMult       1.0 – 4.0  step  0.5
+  MULTIWALK OPTIMIZATION VALUES  (675 total iterations)
+  -------------------------------------------------------
+  Five parameters are optimized; two are fixed to stay well under 1,000.
+
+  Parameter          Values                              Count
+  -----------------  ----------------------------------  -----
+  RegimeLookback     10, 15, 20, 30, 40                  5
+  TransitionWindow   50, 75, 100, 150, 200               5
+  ReturnThreshold    0.25, 0.75, 1.50                    3
+  EntryThreshold     0.15, 0.25, 0.35                    3
+  StopATRMult        1.5, 2.5, 3.5                       3
+                                          Total = 5×5×3×3×3 = 675
+
+  FIXED (not optimized)
+  -----------------  ----  -------------------------------------------
+  ExitThreshold      0.10  Low marginal impact vs EntryThreshold
+  ATRPeriod          14    Classic ATR period; altering it adds ~6x cost
 *******************************************************************************}
 
 Inputs:
